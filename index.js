@@ -392,7 +392,6 @@ function makePanel() {
     close.title = '关闭';
     close.setAttribute('aria-label', close.title);
     close.addEventListener('click', () => panel.close());
-    header.append(title, close);
 
     const toolbar = el('div', 'fb-toolbar');
     search = el('input', 'fb-search');
@@ -426,7 +425,8 @@ function makePanel() {
     });
     colorInput.addEventListener('change', persist);
     controls.append(label, colorInput);
-    toolbar.append(search, controls);
+    header.append(title, controls, close);
+    toolbar.append(search);
 
     results = el('div', 'fb-results');
     status = el('p', 'fb-status');
@@ -521,6 +521,7 @@ function makeSection(className, key, label, count) {
 
 function renderCard(bookmark, text) {
     const card = el('article', 'fb-card');
+    const header = el('div', 'fb-card-header');
     const name = el('div', 'fb-card-name', `${bookmark.name} · #${bookmark.index}`);
 
     const preview = el('details', 'fb-preview');
@@ -567,7 +568,8 @@ function renderCard(bookmark, text) {
         status.textContent = '已移除收藏';
     });
     actions.append(jump, remove);
-    card.append(name, preview, actions);
+    header.append(name, actions);
+    card.append(header, preview);
     return card;
 }
 
