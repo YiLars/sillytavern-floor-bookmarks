@@ -1,0 +1,12 @@
+{
+    "display_name": "楼层收藏",
+    "loading_order": 100,
+    "requires": [],
+    "optional": [],
+    "js": "index.js",
+    "css": "style.css",
+    "author": "YiLars",
+    "version": "1.0.0",
+    "homePage": "https://github.com/YiLars/sillytavern-floor-bookmarks",
+    "minimum_client_version": "1.14.0"
+}

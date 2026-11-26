@@ -1,0 +1,486 @@
+const SETTINGS_KEY = 'floorBookmarks';
+const PALETTES = new Set(['theme', 'neutral', 'custom']);
+const DEFAULT_ACCENT = '#64748b';
+const MESSAGE_SELECTOR = '.mes[mesid]';
+const EMPTY_CHAT = { kind: '', owner: '', chatId: '', name: '' };
+
+let panel;
+let results;
+let search;
+let colorInput;
+let paletteSelect;
+let status;
+let refreshPending = false;
+let jumping = false;
+let toolbarObserver;
+let menuObserver;
+let observedChat;
+let observedMenu;
+
+const context = () => window.SillyTavern?.getContext?.();
+
+function settings() {
+    const store = context().extensionSettings;
+    store[SETTINGS_KEY] ??= { bookmarks: [], palette: 'theme', accent: DEFAULT_ACCENT };
+    return store[SETTINGS_KEY];
+}
+
+function persist() {
+    context().saveSettingsDebounced();
+}
+
+function getChatLocation(ctx) {
+    const chatId = String(ctx.chatId ?? ctx.getCurrentChatId?.() ?? '');
+    if (!chatId) return EMPTY_CHAT;
+
+    if (ctx.groupId != null && ctx.groupId !== '') {
+        const group = ctx.groups?.find(item => String(item.id) === String(ctx.groupId));
+        return { kind: 'group', owner: String(ctx.groupId), chatId, name: group?.name || '群聊' };
+    }
+
+    const character = ctx.characters?.[ctx.characterId];
+    if (!character?.avatar) return EMPTY_CHAT;
+    return { kind: 'character', owner: character.avatar, chatId, name: character.name || '角色' };
+}
+
+function sameChat(a, b) {
+    return a.kind === b.kind && a.owner === b.owner && a.chatId === b.chatId;
+}
+
+function getCategory(ctx, location, message) {
+    if (location.kind === 'group' && !message.is_user && !message.is_system) {
+        const group = ctx.groups?.find(item => String(item.id) === location.owner);
+        const namedMembers = ctx.characters.filter(item =>
+            group?.members?.includes(item.avatar) && item.name === message.name);
+        const avatar = message.original_avatar || (namedMembers.length === 1 ? namedMembers[0].avatar : '');
+        const character = avatar && ctx.characters.find(item => item.avatar === avatar);
+        if (character) return { kind: 'character', owner: avatar, name: character.name };
+    }
+    return { kind: location.kind, owner: location.owner, name: location.name };
+}
+
+function getCategoryName(ctx, category) {
+    if (category.kind === 'character') {
+        return ctx.characters?.find(item => item.avatar === category.owner)?.name || category.name;
+    }
+    return ctx.groups?.find(item => String(item.id) === category.owner)?.name || category.name;
+}
+
+function getStamp(message) {
+    return String(message.send_date ?? '');
+}
+
+function getSpeaker(message) {
+    if (message.is_system) return 'system';
+    if (message.is_user) return 'user';
+    return message.original_avatar || message.name || '';
+}
+
+function resolveFloor(bookmark, chat) {
+    const sameSpeaker = item => item && getSpeaker(item) === bookmark.speaker;
+    const sameStamp = item => getStamp(item) === bookmark.stamp ||
+        item.swipe_info?.some(swipe => swipe && getStamp(swipe) === bookmark.stamp);
+    const sameText = item => item.mes === bookmark.text || item.swipes?.includes(bookmark.text);
+    const original = chat[bookmark.index];
+    if (sameSpeaker(original) && bookmark.stamp && sameStamp(original) && sameText(original)) {
+        return bookmark.index;
+    }
+
+    let stampMatch = -1;
+    let stampCount = 0;
+    let textMatch = -1;
+    let textCount = 0;
+    for (let index = 0; index < chat.length; index++) {
+        const message = chat[index];
+        if (!sameSpeaker(message)) continue;
+        if (bookmark.stamp && !sameStamp(message)) continue;
+        stampMatch = index;
+        stampCount++;
+        if (sameText(message)) {
+            textMatch = index;
+            textCount++;
+        }
+    }
+
+    if (textCount === 1) return textMatch;
+    if (bookmark.stamp && stampCount === 1) return stampMatch;
+    if (!bookmark.stamp && sameSpeaker(original) && sameText(original)) return bookmark.index;
+    return -1;
+}
+
+function el(tag, className, value) {
+    const item = document.createElement(tag);
+    if (className) item.className = className;
+    if (value !== undefined) item.textContent = value;
+    return item;
+}
+
+function icon(name, style = 'solid') {
+    const item = el('span', `fa-${style} fa-${name} fa-fw`);
+    item.setAttribute('aria-hidden', 'true');
+    return item;
+}
+
+function button(className, label, glyph) {
+    const item = el('button', className, label);
+    item.type = 'button';
+    if (glyph) item.prepend(icon(glyph));
+    return item;
+}
+
+function notify(message) {
+    if (window.toastr?.info) window.toastr.info(message);
+}
+
+function toggleBookmark(event, messageNode) {
+    event.preventDefault();
+    event.stopPropagation();
+    const ctx = context();
+    const location = getChatLocation(ctx);
+    const index = Number(messageNode.getAttribute('mesid'));
+    const message = ctx.chat[index];
+    if (!location.kind || typeof message?.mes !== 'string') return;
+
+    const bookmarks = settings().bookmarks;
+    const saved = bookmarks.findIndex(item =>
+        sameChat(item.location, location) && resolveFloor(item, ctx.chat) === index);
+    if (saved >= 0) {
+        bookmarks.splice(saved, 1);
+        notify('已取消收藏');
+    } else {
+        bookmarks.push({
+            location,
+            category: getCategory(ctx, location, message),
+            index,
+            stamp: getStamp(message),
+            speaker: getSpeaker(message),
+            name: message.name || location.name,
+            text: message.mes,
+            savedAt: Date.now(),
+        });
+        notify('已收藏这层');
+    }
+    persist();
+    refreshToolbar();
+}
+
+function refreshToolbar() {
+    const ctx = context();
+    if (!ctx?.extensionSettings || !observedChat) return;
+    const location = getChatLocation(ctx);
+    const saved = new Set(settings().bookmarks.filter(item => sameChat(item.location, location))
+        .map(item => resolveFloor(item, ctx.chat)));
+    for (const row of observedChat.querySelectorAll(MESSAGE_SELECTOR)) {
+        const toolbar = row.querySelector('.mes_buttons');
+        if (!toolbar) continue;
+        const index = Number(row.getAttribute('mesid'));
+        let toggle = toolbar.querySelector('.fb-toggle');
+        if (!toggle) {
+            toggle = button('mes_button fb-toggle', '', 'bookmark');
+            toggle.addEventListener('click', event => toggleBookmark(event, row));
+            const edit = toolbar.querySelector(':scope > .mes_edit');
+            if (edit) edit.before(toggle);
+            else toolbar.append(toggle);
+        }
+
+        const pressed = saved.has(index);
+        toggle.hidden = !location.kind || typeof ctx.chat[index]?.mes !== 'string';
+        toggle.classList.toggle('is-saved', pressed);
+        toggle.setAttribute('aria-pressed', String(pressed));
+        toggle.setAttribute('aria-label', pressed ? '取消收藏这一层' : '收藏这一层');
+        toggle.title = toggle.getAttribute('aria-label');
+        toggle.firstElementChild.classList.toggle('fa-solid', pressed);
+        toggle.firstElementChild.classList.toggle('fa-regular', !pressed);
+    }
+}
+
+function addWandEntry() {
+    if (!observedMenu || observedMenu.querySelector('#fb-wand-entry')) return;
+    const entry = button('list-group-item flex-container flexGap5 interactable', '楼层收藏', 'bookmark');
+    entry.id = 'fb-wand-entry';
+    entry.addEventListener('click', openPanel);
+    observedMenu.append(entry);
+}
+
+function scheduleRefresh() {
+    if (refreshPending) return;
+    refreshPending = true;
+    requestAnimationFrame(() => {
+        refreshPending = false;
+        refreshToolbar();
+    });
+}
+
+function watchHost() {
+    const chat = document.getElementById('chat');
+    const menu = document.getElementById('extensionsMenu');
+    if (chat !== observedChat) {
+        toolbarObserver.disconnect();
+        if (chat) toolbarObserver.observe(chat, { childList: true, subtree: true, attributes: true, attributeFilter: ['mesid'] });
+        observedChat = chat;
+        scheduleRefresh();
+    }
+    if (menu !== observedMenu) {
+        menuObserver.disconnect();
+        if (menu) menuObserver.observe(menu, { childList: true });
+        observedMenu = menu;
+        addWandEntry();
+    }
+}
+
+function plainText(text) {
+    if (!text.includes('<')) return text;
+    const template = document.createElement('template');
+    template.innerHTML = text;
+    template.content.querySelectorAll('script, style, template').forEach(node => node.remove());
+    template.content.querySelectorAll('br, hr').forEach(node => node.replaceWith('\n'));
+    template.content.querySelectorAll('p, div, li, blockquote, summary, tr').forEach(node => node.append('\n'));
+    return template.content.textContent.trim();
+}
+
+function applyPalette() {
+    const { palette, accent } = settings();
+    const effective = PALETTES.has(palette) ? palette : 'theme';
+    panel.dataset.palette = effective;
+    paletteSelect.value = effective;
+    colorInput.value = /^#[0-9a-f]{6}$/i.test(accent) ? accent : DEFAULT_ACCENT;
+    panel.style.setProperty('--fb-custom-accent', colorInput.value);
+    colorInput.hidden = effective !== 'custom';
+}
+
+function makePanel() {
+    panel = el('dialog', 'fb-panel');
+    panel.setAttribute('aria-labelledby', 'fb-title');
+
+    const header = el('header', 'fb-heading');
+    const title = el('h2', 'fb-title', '楼层收藏');
+    title.id = 'fb-title';
+    const close = button('fb-button fb-button-icon', '', 'xmark');
+    close.title = '关闭';
+    close.setAttribute('aria-label', close.title);
+    close.addEventListener('click', () => panel.close());
+    header.append(title, close);
+
+    const toolbar = el('div', 'fb-toolbar');
+    search = el('input', 'fb-search');
+    search.type = 'search';
+    search.placeholder = '搜索角色或收藏内容';
+    search.setAttribute('aria-label', search.placeholder);
+    search.addEventListener('input', renderList);
+
+    const controls = el('div', 'fb-controls');
+    const label = el('label', 'fb-setting', '配色');
+    paletteSelect = el('select', 'fb-mode');
+    for (const [value, name] of [['theme', '跟随酒馆'], ['neutral', '灰白'], ['custom', '自定义']]) {
+        const option = el('option', '', name);
+        option.value = value;
+        paletteSelect.append(option);
+    }
+    paletteSelect.addEventListener('change', () => {
+        settings().palette = paletteSelect.value;
+        applyPalette();
+        persist();
+    });
+    label.append(paletteSelect);
+
+    colorInput = el('input', 'fb-color');
+    colorInput.type = 'color';
+    colorInput.title = '自定义强调色';
+    colorInput.setAttribute('aria-label', colorInput.title);
+    colorInput.addEventListener('input', () => {
+        settings().accent = colorInput.value;
+        panel.style.setProperty('--fb-custom-accent', colorInput.value);
+    });
+    colorInput.addEventListener('change', persist);
+    controls.append(label, colorInput);
+    toolbar.append(search, controls);
+
+    results = el('div', 'fb-results');
+    status = el('p', 'fb-status');
+    status.setAttribute('role', 'status');
+    panel.append(header, toolbar, results, status);
+    panel.addEventListener('click', event => {
+        if (event.target === panel) {
+            const rect = panel.getBoundingClientRect();
+            if (event.clientX < rect.left || event.clientX > rect.right ||
+                event.clientY < rect.top || event.clientY > rect.bottom) panel.close();
+        }
+    });
+    document.body.append(panel);
+}
+
+function openPanel() {
+    if (!panel) makePanel();
+    status.textContent = '';
+    search.value = '';
+    applyPalette();
+    renderList();
+    if (!panel.open) panel.showModal();
+    // Open with focus on Close so mobile keyboards don't hide the collection.
+    panel.querySelector('.fb-button-icon').focus();
+}
+
+function renderList() {
+    const ctx = context();
+    const query = search.value.trim().toLocaleLowerCase();
+    const openGroups = new Map([...results.querySelectorAll('.fb-group')].map(group => [group.dataset.group, group.open]));
+    const groups = new Map();
+    const bookmarks = [...settings().bookmarks].sort((a, b) => b.savedAt - a.savedAt);
+
+    for (const bookmark of bookmarks) {
+        const name = getCategoryName(ctx, bookmark.category);
+        const text = plainText(bookmark.text);
+        const searchable = [name, bookmark.name, bookmark.location.name, bookmark.location.chatId, text];
+        if (query && !searchable.some(value => value.toLocaleLowerCase().includes(query))) continue;
+
+        const key = JSON.stringify([bookmark.category.kind, bookmark.category.owner]);
+        if (!groups.has(key)) groups.set(key, { name, items: [] });
+        groups.get(key).items.push({ bookmark, text });
+    }
+
+    const fragment = document.createDocumentFragment();
+    for (const [key, { name, items }] of groups) {
+        const group = el('details', 'fb-group');
+        group.dataset.group = key;
+        group.open = Boolean(query) || (openGroups.get(key) ?? true);
+        const summary = el('summary', 'fb-group-summary');
+        summary.append(el('span', '', name), el('span', 'fb-group-count', String(items.length)));
+        const cards = el('div', 'fb-group-items');
+        for (const { bookmark, text } of items) cards.append(renderCard(bookmark, text));
+        group.append(summary, cards);
+        fragment.append(group);
+    }
+    if (!groups.size) {
+        const message = query ? '没有找到匹配的收藏。' : '还没有收藏。点击聊天楼层铅笔旁的书签试试。';
+        fragment.append(el('p', 'fb-empty', message));
+    }
+    results.replaceChildren(fragment);
+}
+
+function renderCard(bookmark, text) {
+    const card = el('article', 'fb-card');
+    const top = el('div', 'fb-card-top');
+    top.append(el('div', 'fb-card-name', `${bookmark.name} · #${bookmark.index}`));
+    top.append(el('div', 'fb-card-meta', bookmark.location.chatId));
+
+    const preview = el('details', 'fb-preview');
+    const summary = el('summary', 'fb-card-body');
+    const copy = text || '这层没有可预览的文字';
+    const excerpt = copy.length > 200 ? `${copy.slice(0, 200)}…` : copy;
+    summary.append(el('span', 'fb-excerpt', excerpt), el('span', 'fb-collapse-preview', '收起全文'));
+    preview.append(summary, el('div', 'fb-preview-text', copy));
+
+    const actions = el('div', 'fb-card-actions');
+    const jump = button('fb-button fb-button-primary', '跳到原楼');
+    jump.addEventListener('click', () => jumpToBookmark(bookmark, jump));
+    const remove = button('fb-button', '移除收藏');
+    remove.addEventListener('click', () => {
+        const bookmarks = settings().bookmarks;
+        const index = bookmarks.indexOf(bookmark);
+        if (index < 0) return;
+        bookmarks.splice(index, 1);
+        persist();
+        scheduleRefresh();
+        renderList();
+        status.textContent = '已移除收藏';
+    });
+    actions.append(jump, remove);
+    card.append(top, preview, actions);
+    return card;
+}
+
+async function showBookmarkChat(location) {
+    let ctx = context();
+    if (sameChat(location, getChatLocation(ctx))) return;
+    if (document.body.dataset.generating === 'true') throw new Error('请等回复生成完毕再切换聊天');
+
+    if (location.kind === 'group') {
+        const group = ctx.groups?.find(item => String(item.id) === location.owner);
+        if (!group?.chats?.includes(location.chatId)) throw new Error('原群聊已找不到');
+        if (String(ctx.groupId) !== location.owner) {
+            const { openGroupById } = await import('/scripts/group-chats.js');
+            if (String(context().groupId) !== location.owner) await openGroupById(group.id);
+            ctx = context();
+            if (String(ctx.groupId) !== location.owner) throw new Error('当前无法切换到原群聊');
+        }
+        if (!sameChat(location, getChatLocation(ctx))) await ctx.openGroupChat(group.id, location.chatId);
+        return;
+    }
+
+    if (!ctx.characters.some(item => item.avatar === location.owner)) throw new Error('原角色已找不到');
+    const response = await fetch('/api/characters/chats', {
+        method: 'POST',
+        headers: ctx.getRequestHeaders(),
+        body: JSON.stringify({ avatar_url: location.owner, simple: true }),
+    });
+    if (!response.ok) throw new Error('暂时无法读取聊天列表');
+    const chats = Object.values(await response.json() || {});
+    if (!chats.some(item => item?.file_name === `${location.chatId}.jsonl`)) {
+        throw new Error('原聊天已找不到');
+    }
+    ctx = context();
+    if (document.body.dataset.generating === 'true') throw new Error('请等回复生成完毕再切换聊天');
+    if (ctx.characters[ctx.characterId]?.avatar !== location.owner) {
+        const id = ctx.characters.findIndex(item => item.avatar === location.owner);
+        if (id < 0) throw new Error('原角色已找不到');
+        await ctx.selectCharacterById(id, { switchMenu: false });
+        ctx = context();
+        if (ctx.characters[ctx.characterId]?.avatar !== location.owner) throw new Error('当前无法切换到原角色');
+    }
+    if (!sameChat(location, getChatLocation(ctx))) await ctx.openCharacterChat(location.chatId);
+}
+
+async function jumpToBookmark(bookmark, control) {
+    if (jumping) return;
+    jumping = true;
+    control.disabled = true;
+    status.textContent = '正在查找原楼…';
+    try {
+        await showBookmarkChat(bookmark.location);
+        const ctx = context();
+        if (!sameChat(bookmark.location, getChatLocation(ctx))) throw new Error('当前无法打开原聊天');
+        const index = resolveFloor(bookmark, ctx.chat);
+        if (index < 0) throw new Error('找不到原楼，仍可查看收藏时的内容');
+        await ctx.executeSlashCommandsWithOptions(`/chat-jump ${index}`);
+        status.textContent = '';
+        panel.close();
+    } catch (error) {
+        status.textContent = error.message || '暂时无法打开原楼';
+    } finally {
+        jumping = false;
+        control.disabled = false;
+    }
+}
+
+function onChatRenamed({ avatarId, groupId, oldFileName, newFileName } = {}) {
+    if (!oldFileName || !newFileName) return;
+    const kind = groupId != null && groupId !== '' ? 'group' : 'character';
+    const owner = String(kind === 'group' ? groupId : avatarId);
+    const oldId = oldFileName.replace(/\.jsonl$/i, '');
+    const newId = newFileName.replace(/\.jsonl$/i, '');
+    const matching = settings().bookmarks.filter(item => sameChat(item.location, { kind, owner, chatId: oldId }));
+    for (const bookmark of matching) bookmark.location.chatId = newId;
+    if (matching.length) {
+        persist();
+        scheduleRefresh();
+    }
+}
+
+function initialize() {
+    const ctx = context();
+    if (!ctx?.extensionSettings) return;
+    toolbarObserver = new MutationObserver(scheduleRefresh);
+    menuObserver = new MutationObserver(addWandEntry);
+    // The host creates its wand menu during extension initialization.
+    new MutationObserver(watchHost).observe(document.body, { childList: true, subtree: true });
+    watchHost();
+    const { eventSource, eventTypes } = ctx;
+    for (const name of ['APP_READY', 'CHAT_CHANGED', 'MORE_MESSAGES_LOADED', 'MESSAGE_SWIPED',
+        'CHARACTER_MESSAGE_RENDERED', 'USER_MESSAGE_RENDERED', 'MESSAGE_DELETED', 'MESSAGE_EDITED', 'MESSAGE_UPDATED']) {
+        if (eventTypes?.[name]) eventSource?.on(eventTypes[name], scheduleRefresh);
+    }
+    if (eventTypes?.CHAT_RENAMED) eventSource?.on(eventTypes.CHAT_RENAMED, onChatRenamed);
+}
+
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initialize, { once: true });
+else initialize();
