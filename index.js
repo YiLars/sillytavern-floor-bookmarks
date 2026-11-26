@@ -3,6 +3,25 @@ const PALETTES = new Set(['theme', 'neutral', 'custom']);
 const DEFAULT_ACCENT = '#64748b';
 const MESSAGE_SELECTOR = '.mes[mesid]';
 const EMPTY_CHAT = { kind: '', owner: '', chatId: '', name: '' };
+const OMIT_FROM_SNAPSHOT = [
+    'script', 'style', 'template', 'link', 'meta', 'base', 'noscript', 'object', 'embed',
+    'think', 'thinking', 'reasoning', 'analysis', '.mes_reasoning_details', '.mes_reasoning',
+    '[data-reasoning]', '.TH-collapse-code-block-button', '.code-copy', '.sr-only',
+    '.visually-hidden', '[hidden]', '[inert]', '.TH-render > :not(iframe)',
+].join(', ');
+const FRAME_STYLE = [
+    'display', 'box-sizing', 'color', 'background', 'font-family', 'font-size', 'font-style',
+    'font-weight', 'line-height', 'letter-spacing', 'text-align', 'text-decoration',
+    'text-transform', 'text-shadow', 'white-space', 'word-break', 'opacity',
+    'margin', 'padding', 'border', 'border-radius', 'box-shadow', 'max-width',
+    'min-height', 'object-fit', 'aspect-ratio', 'flex', 'flex-direction', 'flex-wrap', 'gap',
+    'align-items', 'justify-content', 'grid-template-columns', 'vertical-align',
+];
+const SANITIZE_SNAPSHOT = {
+    FORBID_TAGS: ['script', 'style', 'iframe', 'frame', 'object', 'embed', 'form', 'input', 'link', 'meta', 'base', 'template'],
+    FORBID_ATTR: ['id', 'name', 'srcdoc', 'autofocus', 'form', 'target', 'ping'],
+    ALLOW_DATA_ATTR: false,
+};
 
 let panel;
 let results;
@@ -16,6 +35,7 @@ let toolbarObserver;
 let menuObserver;
 let observedChat;
 let observedMenu;
+let purifier;
 
 const context = () => window.SillyTavern?.getContext?.();
 
@@ -76,11 +96,24 @@ function getSpeaker(message) {
     return message.original_avatar || message.name || '';
 }
 
+function fingerprint(text) {
+    let hash = 2166136261;
+    for (let offset = 0; offset < text.length; offset++) {
+        hash = Math.imul(hash ^ text.charCodeAt(offset), 16777619);
+    }
+    return `${text.length}:${(hash >>> 0).toString(16)}`;
+}
+
+function matchesVariant(bookmark, text) {
+    return typeof text === 'string' && fingerprint(text) === bookmark.fingerprint;
+}
+
 function resolveFloor(bookmark, chat) {
     const sameSpeaker = item => item && getSpeaker(item) === bookmark.speaker;
     const sameStamp = item => getStamp(item) === bookmark.stamp ||
         item.swipe_info?.some(swipe => swipe && getStamp(swipe) === bookmark.stamp);
-    const sameText = item => item.mes === bookmark.text || item.swipes?.includes(bookmark.text);
+    const sameText = item => matchesVariant(bookmark, item.mes) ||
+        item.swipes?.some(text => matchesVariant(bookmark, text));
     const original = chat[bookmark.index];
     if (sameSpeaker(original) && bookmark.stamp && sameStamp(original) && sameText(original)) {
         return bookmark.index;
@@ -155,7 +188,8 @@ function toggleBookmark(event, messageNode) {
             stamp: getStamp(message),
             speaker: getSpeaker(message),
             name: message.name || location.name,
-            text: message.mes,
+            fingerprint: fingerprint(message.mes),
+            content: captureBody(messageNode),
             savedAt: Date.now(),
         });
         notify('已收藏这层');
@@ -168,8 +202,20 @@ function refreshToolbar() {
     const ctx = context();
     if (!ctx?.extensionSettings || !observedChat) return;
     const location = getChatLocation(ctx);
-    const saved = new Set(settings().bookmarks.filter(item => sameChat(item.location, location))
-        .map(item => resolveFloor(item, ctx.chat)));
+    const saved = new Map();
+    let settingsChanged = false;
+    let contentChanged = false;
+    for (const bookmark of settings().bookmarks) {
+        if (typeof bookmark.text === 'string') {
+            bookmark.fingerprint = fingerprint(bookmark.text);
+            delete bookmark.text;
+            settingsChanged = true;
+        }
+        if (sameChat(bookmark.location, location)) {
+            const index = resolveFloor(bookmark, ctx.chat);
+            if (index >= 0) saved.set(index, bookmark);
+        }
+    }
     for (const row of observedChat.querySelectorAll(MESSAGE_SELECTOR)) {
         const toolbar = row.querySelector('.mes_buttons');
         if (!toolbar) continue;
@@ -183,7 +229,16 @@ function refreshToolbar() {
             else toolbar.append(toggle);
         }
 
-        const pressed = saved.has(index);
+        const bookmark = saved.get(index);
+        if (bookmark && !bookmark.content && matchesVariant(bookmark, ctx.chat[index]?.mes)) {
+            const content = captureBody(row);
+            if (content) {
+                bookmark.content = content;
+                settingsChanged = true;
+                contentChanged = true;
+            }
+        }
+        const pressed = Boolean(bookmark);
         toggle.hidden = !location.kind || typeof ctx.chat[index]?.mes !== 'string';
         toggle.classList.toggle('is-saved', pressed);
         toggle.setAttribute('aria-pressed', String(pressed));
@@ -192,6 +247,8 @@ function refreshToolbar() {
         toggle.firstElementChild.classList.toggle('fa-solid', pressed);
         toggle.firstElementChild.classList.toggle('fa-regular', !pressed);
     }
+    if (settingsChanged) persist();
+    if (contentChanged && panel?.open) renderList();
 }
 
 function addWandEntry() {
@@ -216,7 +273,11 @@ function watchHost() {
     const menu = document.getElementById('extensionsMenu');
     if (chat !== observedChat) {
         toolbarObserver.disconnect();
-        if (chat) toolbarObserver.observe(chat, { childList: true, subtree: true, attributes: true, attributeFilter: ['mesid'] });
+        observedChat?.removeEventListener('load', scheduleRefresh, true);
+        if (chat) {
+            toolbarObserver.observe(chat, { childList: true, subtree: true, attributes: true, attributeFilter: ['mesid'] });
+            chat.addEventListener('load', scheduleRefresh, true);
+        }
         observedChat = chat;
         scheduleRefresh();
     }
@@ -228,14 +289,84 @@ function watchHost() {
     }
 }
 
-function plainText(text) {
-    if (!text.includes('<')) return text;
-    const template = document.createElement('template');
-    template.innerHTML = text;
-    template.content.querySelectorAll('script, style, template').forEach(node => node.remove());
-    template.content.querySelectorAll('br, hr').forEach(node => node.replaceWith('\n'));
-    template.content.querySelectorAll('p, div, li, blockquote, summary, tr').forEach(node => node.append('\n'));
-    return template.content.textContent.trim();
+function snapshotSanitizer() {
+    if (!purifier && typeof window.DOMPurify === 'function') purifier = window.DOMPurify(window);
+    return purifier;
+}
+
+function copyVisible(source, target, state, inFrame = false) {
+    if (source.nodeType === Node.TEXT_NODE) {
+        target.append(source.data);
+        return;
+    }
+    if (source.nodeType !== Node.ELEMENT_NODE || source.matches(OMIT_FROM_SNAPSHOT)) return;
+    const style = source.ownerDocument.defaultView.getComputedStyle(source);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse' ||
+        style.contentVisibility === 'hidden' || style.opacity === '0') return;
+
+    if (source.localName === 'iframe') {
+        const frameDocument = source.contentDocument;
+        if (!frameDocument) {
+            state.limited = true;
+        } else if (frameDocument.readyState !== 'complete' || !frameDocument.body?.hasChildNodes()) {
+            if (source.hasAttribute('srcdoc') || source.getAttribute('src')) state.pending = true;
+        } else {
+            copyVisible(frameDocument.body, target, state, true);
+        }
+        return;
+    }
+
+    const summary = source.localName === 'details'
+        ? source.querySelector(':scope > summary') : null;
+    if (summary && /^(?:查看)?(?:模型)?(?:思考链|思考过程|思考|推理过程|推理|chain of thought|reasoning|thinking)\s*[:：]?$/iu.test(summary.textContent.trim())) return;
+
+    const doc = target.ownerDocument;
+    const copy = source.localName === 'body' ? doc.createElement('div') : doc.importNode(source, false);
+    if (inFrame && copy.style) {
+        for (const property of FRAME_STYLE) {
+            const value = style.getPropertyValue(property);
+            if (value) copy.style.setProperty(property, value);
+        }
+    }
+    if (source.localName === 'img' && source.currentSrc) {
+        copy.setAttribute('src', source.currentSrc);
+        copy.removeAttribute('srcset');
+    }
+    target.append(copy);
+    if (source.localName === 'details' && !source.open) {
+        if (summary) copyVisible(summary, copy, state, inFrame);
+        return;
+    }
+    for (const child of source.childNodes) copyVisible(child, copy, state, inFrame);
+}
+
+function visibleText(node) {
+    if (node.nodeType === Node.TEXT_NODE) return node.data;
+    if (node.nodeType !== Node.ELEMENT_NODE && node.nodeType !== Node.DOCUMENT_FRAGMENT_NODE) return '';
+    const text = Array.from(node.childNodes, visibleText).join('');
+    return /^(?:address|article|blockquote|br|div|h[1-6]|hr|li|p|pre|section|summary|td|tr)$/i.test(node.localName)
+        ? `\n${text}\n` : text;
+}
+
+function captureBody(row) {
+    const body = row.querySelector('.mes_text');
+    const sanitizer = snapshotSanitizer();
+    if (!body || !sanitizer?.isSupported) return undefined;
+
+    const doc = document.implementation.createHTMLDocument('');
+    const root = doc.createElement('div');
+    const state = { limited: false, pending: false };
+    copyVisible(body, root, state);
+    if (state.pending) return undefined;
+
+    const fragment = sanitizer.sanitize(root.firstElementChild?.innerHTML ?? '', {
+        ...SANITIZE_SNAPSHOT,
+        RETURN_DOM_FRAGMENT: true,
+    });
+    const text = visibleText(fragment).trim();
+    const cleaned = doc.createElement('div');
+    cleaned.append(fragment);
+    return { html: cleaned.innerHTML, text, limited: state.limited };
 }
 
 function applyPalette() {
@@ -329,7 +460,7 @@ function renderList() {
 
     for (const bookmark of bookmarks) {
         const name = getCategoryName(ctx, bookmark.category);
-        const text = plainText(bookmark.text);
+        const text = bookmark.content?.text ?? '';
         const searchable = [name, bookmark.name, bookmark.location.name, bookmark.location.chatId, text];
         if (query && !searchable.some(value => value.toLocaleLowerCase().includes(query))) continue;
 
@@ -365,15 +496,37 @@ function renderCard(bookmark, text) {
 
     const preview = el('details', 'fb-preview');
     const summary = el('summary', 'fb-card-body');
-    const copy = text || '这层没有可预览的文字';
+    const copy = text || '展开正文';
     const excerpt = copy.length > 200 ? `${copy.slice(0, 200)}…` : copy;
     summary.append(el('span', 'fb-excerpt', excerpt), el('span', 'fb-collapse-preview', '收起全文'));
-    preview.append(summary, el('div', 'fb-preview-text', copy));
+    if (bookmark.content?.html) {
+        preview.append(summary);
+        preview.addEventListener('toggle', () => {
+            if (!preview.open || preview.querySelector('.fb-rendered-host')) return;
+            const wrapper = el('div', 'fb-rendered-host');
+            const body = el('div', 'fb-rendered mes_text');
+            const sanitizer = snapshotSanitizer();
+            if (sanitizer?.isSupported) {
+                body.append(sanitizer.sanitize(bookmark.content.html, {
+                    ...SANITIZE_SNAPSHOT,
+                    RETURN_DOM_FRAGMENT: true,
+                }));
+            }
+            wrapper.append(body);
+            preview.append(wrapper);
+        });
+    } else {
+        const hint = bookmark.content ? '原楼没有可显示的正文。' : '等原楼显示后自动补存正文。';
+        preview.append(el('p', 'fb-preview-note', hint));
+    }
+    if (bookmark.content?.limited) preview.append(el('p', 'fb-preview-note', '部分嵌入内容可在原楼查看。'));
 
     const actions = el('div', 'fb-card-actions');
     const jump = button('fb-button fb-button-primary', '跳到原楼');
     jump.addEventListener('click', () => jumpToBookmark(bookmark, jump));
-    const remove = button('fb-button', '移除收藏');
+    const remove = button('fb-button fb-button-icon', '', 'trash-can');
+    remove.title = '移除收藏';
+    remove.setAttribute('aria-label', remove.title);
     remove.addEventListener('click', () => {
         const bookmarks = settings().bookmarks;
         const index = bookmarks.indexOf(bookmark);
@@ -440,7 +593,9 @@ async function jumpToBookmark(bookmark, control) {
         const ctx = context();
         if (!sameChat(bookmark.location, getChatLocation(ctx))) throw new Error('当前无法打开原聊天');
         const index = resolveFloor(bookmark, ctx.chat);
-        if (index < 0) throw new Error('找不到原楼，仍可查看收藏时的内容');
+        if (index < 0) {
+            throw new Error(bookmark.content ? '找不到原楼，仍可查看收藏时的正文' : '找不到原楼，暂时无法补存正文');
+        }
         await ctx.executeSlashCommandsWithOptions(`/chat-jump ${index}`);
         status.textContent = '';
         panel.close();
