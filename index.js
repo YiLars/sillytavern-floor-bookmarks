@@ -29,6 +29,8 @@ let search;
 let colorInput;
 let paletteSelect;
 let status;
+let openSections = new Set();
+let showingSearch = false;
 let refreshPending = false;
 let jumping = false;
 let toolbarObserver;
@@ -395,7 +397,7 @@ function makePanel() {
     const toolbar = el('div', 'fb-toolbar');
     search = el('input', 'fb-search');
     search.type = 'search';
-    search.placeholder = '搜索角色或收藏内容';
+    search.placeholder = '搜索角色、聊天档或正文';
     search.setAttribute('aria-label', search.placeholder);
     search.addEventListener('input', renderList);
 
@@ -444,9 +446,13 @@ function openPanel() {
     if (!panel) makePanel();
     status.textContent = '';
     search.value = '';
+    results.replaceChildren();
+    openSections.clear();
+    showingSearch = false;
     applyPalette();
     renderList();
     if (!panel.open) panel.showModal();
+    results.scrollTop = 0;
     // Open with focus on Close so mobile keyboards don't hide the collection.
     panel.querySelector('.fb-button-icon').focus();
 }
@@ -454,32 +460,46 @@ function openPanel() {
 function renderList() {
     const ctx = context();
     const query = search.value.trim().toLocaleLowerCase();
-    const openGroups = new Map([...results.querySelectorAll('.fb-group')].map(group => [group.dataset.group, group.open]));
+    if (!showingSearch) {
+        const open = results.querySelectorAll(
+            ':scope > .fb-group[open], :scope > .fb-group > .fb-group-items > .fb-chat[open]',
+        );
+        openSections = new Set(Array.from(open, section => section.dataset.section));
+    }
+    showingSearch = Boolean(query);
+
     const groups = new Map();
     const bookmarks = [...settings().bookmarks].sort((a, b) => b.savedAt - a.savedAt);
 
     for (const bookmark of bookmarks) {
+        const { kind, owner, chatId, name: chatOwnerName } = bookmark.location;
         const name = getCategoryName(ctx, bookmark.category);
         const text = bookmark.content?.text ?? '';
-        const searchable = [name, bookmark.name, bookmark.location.name, bookmark.location.chatId, text];
+        const searchable = [name, bookmark.name, chatOwnerName, chatId, text];
         if (query && !searchable.some(value => value.toLocaleLowerCase().includes(query))) continue;
 
-        const key = JSON.stringify([bookmark.category.kind, bookmark.category.owner]);
-        if (!groups.has(key)) groups.set(key, { name, items: [] });
-        groups.get(key).items.push({ bookmark, text });
+        const roleKey = JSON.stringify([bookmark.category.kind, bookmark.category.owner]);
+        if (!groups.has(roleKey)) groups.set(roleKey, { name, chats: new Map(), count: 0 });
+        const role = groups.get(roleKey);
+        const chatKey = JSON.stringify([roleKey, kind, owner, chatId]);
+        if (!role.chats.has(chatKey)) {
+            const label = kind === 'group' && bookmark.category.kind === 'character'
+                ? `${chatOwnerName} · ${chatId}` : chatId;
+            role.chats.set(chatKey, { label, items: [] });
+        }
+        role.chats.get(chatKey).items.push({ bookmark, text });
+        role.count++;
     }
 
     const fragment = document.createDocumentFragment();
-    for (const [key, { name, items }] of groups) {
-        const group = el('details', 'fb-group');
-        group.dataset.group = key;
-        group.open = Boolean(query) || (openGroups.get(key) ?? true);
-        const summary = el('summary', 'fb-group-summary');
-        summary.append(el('span', '', name), el('span', 'fb-group-count', String(items.length)));
-        const cards = el('div', 'fb-group-items');
-        for (const { bookmark, text } of items) cards.append(renderCard(bookmark, text));
-        group.append(summary, cards);
-        fragment.append(group);
+    for (const [roleKey, { name, chats, count }] of groups) {
+        const role = makeSection('fb-group', roleKey, name, count);
+        for (const [chatKey, { label, items }] of chats) {
+            const chat = makeSection('fb-chat', chatKey, label, items.length);
+            for (const { bookmark, text } of items) chat.items.append(renderCard(bookmark, text));
+            role.items.append(chat.section);
+        }
+        fragment.append(role.section);
     }
     if (!groups.size) {
         const message = query ? '没有找到匹配的收藏。' : '还没有收藏。点击聊天楼层铅笔旁的书签试试。';
@@ -488,11 +508,20 @@ function renderList() {
     results.replaceChildren(fragment);
 }
 
+function makeSection(className, key, label, count) {
+    const section = el('details', className);
+    section.dataset.section = key;
+    section.open = showingSearch || openSections.has(key);
+    const summary = el('summary', `${className}-summary`);
+    summary.append(el('span', '', label), el('span', `${className}-count`, String(count)));
+    const items = el('div', `${className}-items`);
+    section.append(summary, items);
+    return { section, items };
+}
+
 function renderCard(bookmark, text) {
     const card = el('article', 'fb-card');
-    const top = el('div', 'fb-card-top');
-    top.append(el('div', 'fb-card-name', `${bookmark.name} · #${bookmark.index}`));
-    top.append(el('div', 'fb-card-meta', bookmark.location.chatId));
+    const name = el('div', 'fb-card-name', `${bookmark.name} · #${bookmark.index}`);
 
     const preview = el('details', 'fb-preview');
     const summary = el('summary', 'fb-card-body');
@@ -538,7 +567,7 @@ function renderCard(bookmark, text) {
         status.textContent = '已移除收藏';
     });
     actions.append(jump, remove);
-    card.append(top, preview, actions);
+    card.append(name, preview, actions);
     return card;
 }
 
