@@ -132,7 +132,7 @@ dialog.fb-panel[data-palette="custom"] {
     }
 }
 
-.fb-panel :is(.fb-search, .fb-mode, .fb-color, .fb-button) {
+.fb-panel :is(.fb-search, .fb-mode, .fb-color, .fb-button, .fb-name-input) {
     box-sizing: border-box;
 }
 
@@ -190,7 +190,7 @@ dialog.fb-panel[data-palette="custom"] {
     white-space: nowrap;
 }
 
-.fb-panel :is(.fb-search, .fb-mode, .fb-color, .fb-button) {
+.fb-panel :is(.fb-search, .fb-mode, .fb-color, .fb-button, .fb-name-input) {
     min-block-size: var(--fb-control-size);
     margin: 0;
     border: 1px solid var(--fb-border);
@@ -211,7 +211,7 @@ dialog.fb-panel[data-palette="custom"] {
     font-size: max(1em, 16px);
 }
 
-.fb-panel .fb-search::placeholder {
+.fb-panel :is(.fb-search, .fb-name-input)::placeholder {
     color: var(--fb-muted);
     opacity: 1;
 }
@@ -314,6 +314,18 @@ dialog.fb-panel[data-palette="custom"] {
     min-inline-size: 0;
 }
 
+.fb-panel .fb-chat-titles {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.fb-panel .fb-chat[open] > summary .fb-chat-titles,
+.fb-panel .fb-chat:not([open]) > summary .fb-chat-file {
+    display: none;
+}
+
 .fb-panel .fb-chat-items {
     display: grid;
     gap: 0.5rem;
@@ -350,6 +362,39 @@ dialog.fb-panel[data-palette="custom"] {
 
 .fb-panel .fb-card-actions {
     flex: 0 0 auto;
+}
+
+.fb-panel .fb-floor-ref {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.12rem;
+    white-space: nowrap;
+}
+
+.fb-panel .fb-floor-ref .fb-rename {
+    inline-size: 26px;
+    min-block-size: 26px;
+    color: var(--fb-muted);
+    font-size: 0.76em;
+}
+
+.fb-panel .fb-name-editor {
+    display: flex;
+    align-items: center;
+    gap: 0.25rem;
+    margin: 0.3rem 0;
+}
+
+.fb-panel .fb-name-input {
+    flex: 1 1 0;
+    inline-size: 0;
+    min-inline-size: 0;
+    padding: 0.25rem 0.4rem;
+    font-size: max(1em, 16px);
+}
+
+.fb-panel .fb-name-editor .fb-button {
+    flex: none;
 }
 
 .fb-panel .fb-card-actions .fb-button-primary {
@@ -446,7 +491,7 @@ dialog.fb-panel[data-palette="custom"] {
     background: transparent;
 }
 
-.fb-panel :is(.fb-button, .fb-search, .fb-mode, .fb-color, .fb-group-summary, .fb-chat-summary, .fb-card-body):focus-visible {
+.fb-panel :is(.fb-button, .fb-search, .fb-name-input, .fb-mode, .fb-color, .fb-group-summary, .fb-chat-summary, .fb-card-body):focus-visible {
     outline: 2px solid var(--fb-focus);
     outline-offset: -2px;
 }

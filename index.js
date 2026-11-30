@@ -396,7 +396,7 @@ function makePanel() {
     const toolbar = el('div', 'fb-toolbar');
     search = el('input', 'fb-search');
     search.type = 'search';
-    search.placeholder = '搜索角色、聊天档或正文';
+    search.placeholder = '搜索角色、聊天档、楼层名或正文';
     search.setAttribute('aria-label', search.placeholder);
     search.addEventListener('input', renderList);
 
@@ -457,6 +457,12 @@ function openPanel() {
     panel.querySelector('.fb-button-icon').focus();
 }
 
+function matchesSearch(bookmark, roleName, query) {
+    const values = [roleName, bookmark.name, bookmark.location.name, bookmark.location.chatId,
+        bookmark.customTitle, bookmark.content?.text];
+    return !query || values.some(value => value?.toLocaleLowerCase().includes(query));
+}
+
 function renderList() {
     const ctx = context();
     const query = search.value.trim().toLocaleLowerCase();
@@ -475,8 +481,7 @@ function renderList() {
         const { kind, owner, chatId, name: chatOwnerName } = bookmark.location;
         const name = getCategoryName(ctx, bookmark.category);
         const text = bookmark.content?.text ?? '';
-        const searchable = [name, bookmark.name, chatOwnerName, chatId, text];
-        if (query && !searchable.some(value => value.toLocaleLowerCase().includes(query))) continue;
+        if (!matchesSearch(bookmark, name, query)) continue;
 
         const roleKey = JSON.stringify([bookmark.category.kind, bookmark.category.owner]);
         if (!groups.has(roleKey)) groups.set(roleKey, { name, chats: new Map(), count: 0 });
@@ -496,7 +501,28 @@ function renderList() {
         const role = makeSection('fb-group', roleKey, name, count);
         for (const [chatKey, { label, items }] of chats) {
             const chat = makeSection('fb-chat', chatKey, label, items.length);
-            for (const { bookmark, text } of items) chat.items.append(renderCard(bookmark, text));
+            const updateChatLabel = () => {
+                const titles = items.map(({ bookmark }) => bookmark.customTitle).filter(Boolean);
+                chat.label.textContent = label;
+                if (titles.length) {
+                    chat.label.replaceChildren(el('span', 'fb-chat-titles', titles.join('、')),
+                        el('span', 'fb-chat-file', label));
+                    chat.label.title = label;
+                } else {
+                    chat.label.removeAttribute('title');
+                }
+            };
+            updateChatLabel();
+            for (const { bookmark, text } of items) {
+                chat.items.append(renderCard(bookmark, text, () => {
+                    if (matchesSearch(bookmark, name, query)) {
+                        updateChatLabel();
+                    } else {
+                        renderList();
+                        search.focus();
+                    }
+                }));
+            }
             role.items.append(chat.section);
         }
         fragment.append(role.section);
@@ -513,16 +539,72 @@ function makeSection(className, key, label, count) {
     section.dataset.section = key;
     section.open = showingSearch || openSections.has(key);
     const summary = el('summary', `${className}-summary`);
-    summary.append(el('span', '', label), el('span', `${className}-count`, String(count)));
+    const labelNode = el('span', '', label);
+    summary.append(labelNode, el('span', `${className}-count`, String(count)));
     const items = el('div', `${className}-items`);
     section.append(summary, items);
-    return { section, items };
+    return { section, items, label: labelNode };
 }
 
-function renderCard(bookmark, text) {
+function editFloorTitle(header, pencil, bookmark, onSave) {
+    const existing = header.nextElementSibling;
+    if (existing?.matches('.fb-name-editor')) {
+        existing.querySelector('input').focus();
+        return;
+    }
+    const form = el('form', 'fb-name-editor');
+    const input = el('input', 'fb-name-input');
+    input.type = 'text';
+    input.enterKeyHint = 'done';
+    input.placeholder = '楼层名字（留空恢复默认）';
+    input.setAttribute('aria-label', input.placeholder);
+    input.value = bookmark.customTitle || '';
+    const save = button('fb-button', '保存');
+    save.type = 'submit';
+    const cancel = button('fb-button', '取消');
+    const close = () => {
+        form.remove();
+        pencil.focus({ preventScroll: true });
+    };
+    cancel.addEventListener('click', close);
+    form.addEventListener('keydown', event => {
+        if (event.key === 'Escape' && !event.isComposing) {
+            event.preventDefault();
+            event.stopPropagation();
+            close();
+        }
+    });
+    form.addEventListener('submit', event => {
+        event.preventDefault();
+        const title = input.value.trim();
+        close();
+        if (title === (bookmark.customTitle || '')) return;
+        if (title) bookmark.customTitle = title;
+        else delete bookmark.customTitle;
+        persist();
+        onSave();
+    });
+    form.append(input, save, cancel);
+    header.after(form);
+    input.focus();
+    input.select();
+}
+
+function renderCard(bookmark, text, onRename) {
     const card = el('article', 'fb-card');
     const header = el('div', 'fb-card-header');
-    const name = el('div', 'fb-card-name', `${bookmark.name} · #${bookmark.index}`);
+    const name = el('div', 'fb-card-name');
+    const title = el('span', '', bookmark.customTitle || bookmark.name);
+    const floor = el('span', 'fb-floor-ref', `#${bookmark.index}`);
+    const pencil = button('fb-button fb-button-icon fb-rename', '', 'pencil');
+    pencil.title = '修改楼层名字';
+    pencil.setAttribute('aria-label', `修改 #${bookmark.index} 楼层名字`);
+    pencil.addEventListener('click', () => editFloorTitle(header, pencil, bookmark, () => {
+        title.textContent = bookmark.customTitle || bookmark.name;
+        onRename();
+    }));
+    floor.append(pencil);
+    name.append(title, ' · ', floor);
 
     const preview = el('details', 'fb-preview');
     const summary = el('summary', 'fb-card-body');
