@@ -314,18 +314,6 @@ dialog.fb-panel[data-palette="custom"] {
     min-inline-size: 0;
 }
 
-.fb-panel .fb-chat-titles {
-    display: block;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-}
-
-.fb-panel .fb-chat[open] > summary .fb-chat-titles,
-.fb-panel .fb-chat:not([open]) > summary .fb-chat-file {
-    display: none;
-}
-
 .fb-panel .fb-chat-items {
     display: grid;
     gap: 0.5rem;

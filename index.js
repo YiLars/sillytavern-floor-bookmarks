@@ -501,23 +501,9 @@ function renderList() {
         const role = makeSection('fb-group', roleKey, name, count);
         for (const [chatKey, { label, items }] of chats) {
             const chat = makeSection('fb-chat', chatKey, label, items.length);
-            const updateChatLabel = () => {
-                const titles = items.map(({ bookmark }) => bookmark.customTitle).filter(Boolean);
-                chat.label.textContent = label;
-                if (titles.length) {
-                    chat.label.replaceChildren(el('span', 'fb-chat-titles', titles.join('、')),
-                        el('span', 'fb-chat-file', label));
-                    chat.label.title = label;
-                } else {
-                    chat.label.removeAttribute('title');
-                }
-            };
-            updateChatLabel();
             for (const { bookmark, text } of items) {
                 chat.items.append(renderCard(bookmark, text, () => {
-                    if (matchesSearch(bookmark, name, query)) {
-                        updateChatLabel();
-                    } else {
+                    if (!matchesSearch(bookmark, name, query)) {
                         renderList();
                         search.focus();
                     }
@@ -543,7 +529,7 @@ function makeSection(className, key, label, count) {
     summary.append(labelNode, el('span', `${className}-count`, String(count)));
     const items = el('div', `${className}-items`);
     section.append(summary, items);
-    return { section, items, label: labelNode };
+    return { section, items };
 }
 
 function editFloorTitle(header, pencil, bookmark, onSave) {
